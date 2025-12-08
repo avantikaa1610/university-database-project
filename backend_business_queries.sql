@@ -21,6 +21,22 @@ JOIN `course` c ON s.`course_id` = c.`course_id`
 WHERE s.`instructor_id` = ? AND s.`year` = ? AND s.`term` = ?
 ORDER BY s.`course_id`, s.`section_number`;
 
+-- Get sections for a specific (degree, semester, instructor) combination
+-- Used for: Filter sections by degree when instructor teaches for multiple degrees
+-- Parameters: @instructor_id, @year, @term, @degree_name, @degree_level
+SELECT s.`course_id`, s.`section_number`, s.`enrollment_count`,
+       c.`name` AS course_name,
+       CASE 
+           WHEN dc.`course_id` IS NOT NULL THEN 1
+           ELSE 0
+       END AS is_in_degree
+FROM `section` s
+JOIN `course` c ON s.`course_id` = c.`course_id`
+JOIN `degree_course` dc ON s.`course_id` = dc.`course_id`
+                       AND dc.`degree_name` = ? AND dc.`degree_level` = ?
+WHERE s.`instructor_id` = ? AND s.`year` = ? AND s.`term` = ?
+ORDER BY s.`course_id`, s.`section_number`;
+
 -- Get sections with evaluation completion status for an instructor
 -- Used for: Evaluation entry - Overview of what needs to be entered
 SELECT 
@@ -49,6 +65,36 @@ WHERE s.`instructor_id` = ? AND s.`year` = ? AND s.`term` = ?
       AND dco.`degree_name` = ? AND dco.`degree_level` = ?
 GROUP BY s.`course_id`, s.`section_number`, c.`name`, s.`enrollment_count`
 ORDER BY s.`course_id`, s.`section_number`;
+
+-- Check evaluation status (Complete/Partial/Not Entered) for a section
+-- Used for: Status check - returns clear status for a specific section and degree
+-- Parameters: @degree_name, @degree_level, @course_id, @year, @term, @section_number
+SELECT 
+    s.`course_id`,
+    s.`section_number`,
+    c.`name` AS course_name,
+    COUNT(DISTINCT dco.`objective_id`) AS total_objectives,
+    COUNT(DISTINCT e.`objective_id`) AS evaluated_objectives,
+    CASE 
+        WHEN COUNT(DISTINCT dco.`objective_id`) = 0 THEN 'Not Entered'
+        WHEN COUNT(DISTINCT e.`objective_id`) = 0 THEN 'Not Entered'
+        WHEN COUNT(DISTINCT e.`objective_id`) < COUNT(DISTINCT dco.`objective_id`) THEN 'Partial'
+        WHEN COUNT(DISTINCT e.`objective_id`) = COUNT(DISTINCT dco.`objective_id`) THEN 'Complete'
+        ELSE 'Unknown'
+    END AS status
+FROM `section` s
+JOIN `course` c ON s.`course_id` = c.`course_id`
+JOIN `degree_course_objective` dco ON s.`course_id` = dco.`course_id`
+                                  AND dco.`degree_name` = ? AND dco.`degree_level` = ?
+LEFT JOIN `evaluation` e ON dco.`degree_name` = e.`degree_name` 
+                          AND dco.`degree_level` = e.`degree_level`
+                          AND dco.`course_id` = e.`course_id`
+                          AND dco.`objective_id` = e.`objective_id`
+                          AND e.`year` = s.`year`
+                          AND e.`term` = s.`term`
+                          AND e.`section_number` = s.`section_number`
+WHERE s.`course_id` = ? AND s.`year` = ? AND s.`term` = ? AND s.`section_number` = ?
+GROUP BY s.`course_id`, s.`section_number`, c.`name`;
 
 -- Get objectives for a section within a degree
 -- Used for: Evaluation entry - Step 2 (show objectives that need evaluation)
@@ -84,6 +130,105 @@ ORDER BY dco.`objective_id`;
 SELECT `name` AS method_name
 FROM `evaluation_method`
 ORDER BY `name`;
+
+-- ============================================
+-- DUPLICATE EVALUATION ACROSS DEGREES
+-- ============================================
+
+-- Duplicate evaluation from one degree to another for the same course/section
+-- Used for: When a course is shared between multiple degrees, copy evaluation data
+-- Parameters: @source_degree_name, @source_degree_level, @target_degree_name, @target_degree_level,
+--             @course_id, @year, @term, @section_number
+-- Note: This query finds evaluations that should be copied but don't exist in target degree yet
+SELECT 
+    e_source.`objective_id`,
+    e_source.`method_name`,
+    e_source.`count_A`,
+    e_source.`count_B`,
+    e_source.`count_C`,
+    e_source.`count_F`,
+    e_source.`improvement_suggestion`,
+    o.`title` AS objective_title,
+    CASE 
+        WHEN e_target.`objective_id` IS NOT NULL THEN 'Already exists in target degree'
+        WHEN dco_target.`objective_id` IS NULL THEN 'Objective not in target degree-course'
+        ELSE 'Ready to copy'
+    END AS copy_status
+FROM `evaluation` e_source
+JOIN `objective` o ON e_source.`objective_id` = o.`objective_id`
+LEFT JOIN `degree_course_objective` dco_target ON e_source.`course_id` = dco_target.`course_id`
+                                                  AND e_source.`objective_id` = dco_target.`objective_id`
+                                                  AND dco_target.`degree_name` = ? AND dco_target.`degree_level` = ?
+LEFT JOIN `evaluation` e_target ON e_source.`course_id` = e_target.`course_id`
+                                 AND e_source.`year` = e_target.`year`
+                                 AND e_source.`term` = e_target.`term`
+                                 AND e_source.`section_number` = e_target.`section_number`
+                                 AND e_source.`objective_id` = e_target.`objective_id`
+                                 AND e_target.`degree_name` = ? AND e_target.`degree_level` = ?
+WHERE e_source.`degree_name` = ? AND e_source.`degree_level` = ?
+      AND e_source.`course_id` = ? AND e_source.`year` = ? AND e_source.`term` = ? AND e_source.`section_number` = ?
+ORDER BY e_source.`objective_id`;
+
+-- Insert statement template for duplicating evaluation
+-- Used for: Backend to execute INSERT statements for each evaluation to be copied
+-- Parameters: @target_degree_name, @target_degree_level, @course_id, @year, @term, @section_number,
+--             @objective_id, @method_name, @count_A, @count_B, @count_C, @count_F, @improvement_suggestion
+INSERT INTO `evaluation` (
+    `degree_name`, `degree_level`, `course_id`, `year`, `term`, `section_number`,
+    `objective_id`, `method_name`, `count_A`, `count_B`, `count_C`, `count_F`, `improvement_suggestion`
+)
+SELECT 
+    ? AS `degree_name`,
+    ? AS `degree_level`,
+    e.`course_id`,
+    e.`year`,
+    e.`term`,
+    e.`section_number`,
+    e.`objective_id`,
+    e.`method_name`,
+    e.`count_A`,
+    e.`count_B`,
+    e.`count_C`,
+    e.`count_F`,
+    e.`improvement_suggestion`
+FROM `evaluation` e
+WHERE e.`degree_name` = ? AND e.`degree_level` = ?
+      AND e.`course_id` = ? AND e.`year` = ? AND e.`term` = ? AND e.`section_number` = ?
+      AND e.`objective_id` = ?
+      -- Check that objective exists in target degree-course
+      AND EXISTS (
+          SELECT 1 FROM `degree_course_objective` dco
+          WHERE dco.`degree_name` = ? AND dco.`degree_level` = ?
+                AND dco.`course_id` = e.`course_id`
+                AND dco.`objective_id` = e.`objective_id`
+      )
+      -- Check that evaluation doesn't already exist in target degree
+      AND NOT EXISTS (
+          SELECT 1 FROM `evaluation` e_target
+          WHERE e_target.`degree_name` = ? AND e_target.`degree_level` = ?
+                AND e_target.`course_id` = e.`course_id`
+                AND e_target.`year` = e.`year`
+                AND e_target.`term` = e.`term`
+                AND e_target.`section_number` = e.`section_number`
+                AND e_target.`objective_id` = e.`objective_id`
+      );
+
+-- Check which courses can have evaluations duplicated (courses shared between degrees)
+-- Used for: Display list of courses eligible for duplication
+-- Parameters: @source_degree_name, @source_degree_level
+SELECT DISTINCT
+    dc_source.`course_id`,
+    c.`name` AS course_name,
+    COUNT(DISTINCT CONCAT(dc.`degree_name`, '-', dc.`degree_level`)) AS num_degrees,
+    GROUP_CONCAT(DISTINCT CONCAT(dc.`degree_name`, ' ', dc.`degree_level`) ORDER BY dc.`degree_name`, dc.`degree_level` SEPARATOR ', ') AS degree_list
+FROM `degree_course` dc_source
+JOIN `course` c ON dc_source.`course_id` = c.`course_id`
+JOIN `degree_course` dc ON dc_source.`course_id` = dc.`course_id`
+WHERE dc_source.`degree_name` = ? AND dc_source.`degree_level` = ?
+      AND (dc.`degree_name` != ? OR dc.`degree_level` != ?)
+GROUP BY dc_source.`course_id`, c.`name`
+HAVING num_degrees > 0
+ORDER BY c.`course_id`;
 
 -- ============================================
 -- EVALUATION STATISTICS AND REPORTS
